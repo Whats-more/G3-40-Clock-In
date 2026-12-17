@@ -1,0 +1,52 @@
+{
+  "name": "react-example",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "nuxt dev --port 3000 --host 0.0.0.0",
+    "start": "node .output/server/index.mjs",
+    "build": "NUXT_IGNORE_LOCK=1 nuxt build",
+    "preview": "nuxt preview",
+    "clean": "rm -rf .nuxt .output dist server.js",
+    "lint": "nuxt prepare && tsc --noEmit"
+  },
+  "dependencies": {
+    "@google/genai": "^2.4.0",
+    "@pinia/nuxt": "^1.0.3",
+    "@tailwindcss/vite": "^4.3.3",
+    "@tanstack/vue-query": "^5.108.7",
+    "@trpc/client": "^11.36.15",
+    "@trpc/server": "^11.36.15",
+    "@types/better-sqlite3": "^9.6.0",
+    "@vitejs/plugin-react": "^6.1.1",
+    "@vitejs/plugin-vue": "^6.1.1",
+    "better-sqlite3": "^13.2.0",
+    "dotenv": "^17.2.3",
+    "drizzle-kit": "^0.31.11",
+    "drizzle-orm": "^0.45.4",
+    "express": "^4.21.2",
+    "lucide-react": "^0.546.0",
+    "lucide-vue-next": "^1.0.0",
+    "nuxt": "^4.7.1",
+    "pinia": "^4.1.0",
+    "pinyin-pro": "^3.29.5",
+    "react": "^19.0.1",
+    "react-dom": "^19.0.1",
+    "vite": "^8.3.0",
+    "vue": "^3.5.47",
+    "vue-router": "^5.7.1",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^22.14.0",
+    "@types/react": "^19.3.0",
+    "@types/react-dom": "^19.3.0",
+    "autoprefixer": "^10.4.21",
+    "esbuild": "^0.25.0",
+    "tailwindcss": "^4.3.3",
+    "tsx": "^4.21.0",
+    "typescript": "^7.0.2",
+    "@types/express": "^4.17.21"
+  }
+}

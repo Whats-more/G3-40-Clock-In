@@ -1,0 +1,6 @@
+{
+  "name": "请求帮忙考勤",
+  "description": "简洁的考勤协助申请表单与管理员查询后台，支持40+成员搜索下拉选择、自定义名单及密码保护的请求管理列表。",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
