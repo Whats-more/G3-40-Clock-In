@@ -2,12 +2,12 @@ import { TRPCError } from '@trpc/server';
 import { and, asc, desc, eq, inArray, ne, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import {
-  db,
   finishCurrentAttendanceManually,
   generateUniqueHashCode,
   getAttendanceScheduleStatus,
   getTodayChinaStartIso,
   syncAutoProcessedRequests,
+  type AppDb,
 } from '../../db';
 import { attendanceRequests, nameOptions } from '../../db/schema';
 import {
@@ -19,41 +19,46 @@ import {
   isRateLimited,
   recordFailedAttempt,
   revokeAdminSession,
-  timingSafeEqualHex,
   verifyAdminPasscode,
 } from '../../utils/auth';
+import { timingSafeEqualHex } from '../../utils/crypto';
 import { adminProcedure, publicProcedure, router } from '../init';
 
 const MAX_NAME_LENGTH = 50;
 const MAX_NOTE_LENGTH = 500;
 const MAX_BATCH_NAMES = 200;
+const D1_BATCH_CHUNK_SIZE = 50;
 
 function escapeLikePattern(input: string): string {
   return input.replace(/[\\%_]/g, '\\$&');
 }
 
+async function listNameOptions(db: AppDb) {
+  const rows = await db
+    .select({
+      id: nameOptions.id,
+      name: nameOptions.name,
+      sortOrder: nameOptions.sortOrder,
+      isPermanent: nameOptions.isPermanent,
+      permanentAt: nameOptions.permanentAt,
+    })
+    .from(nameOptions)
+    .orderBy(asc(nameOptions.sortOrder), asc(nameOptions.id))
+    .all();
+
+  return rows.map((row) => ({
+    id: row.id,
+    name: row.name,
+    sortOrder: row.sortOrder,
+    isPermanent: Boolean(row.isPermanent),
+    permanentAt: row.permanentAt,
+  }));
+}
+
 export const appRouter = router({
   names: router({
-    list: publicProcedure.query(() => {
-      const rows = db
-        .select({
-          id: nameOptions.id,
-          name: nameOptions.name,
-          sortOrder: nameOptions.sortOrder,
-          isPermanent: nameOptions.isPermanent,
-          permanentAt: nameOptions.permanentAt,
-        })
-        .from(nameOptions)
-        .orderBy(asc(nameOptions.sortOrder), asc(nameOptions.id))
-        .all();
-
-      return rows.map((row) => ({
-        id: row.id,
-        name: row.name,
-        sortOrder: row.sortOrder,
-        isPermanent: Boolean(row.isPermanent),
-        permanentAt: row.permanentAt,
-      }));
+    list: publicProcedure.query(async ({ ctx }) => {
+      return listNameOptions(ctx.db);
     }),
 
     add: adminProcedure
@@ -62,7 +67,7 @@ export const appRouter = router({
           names: z.array(z.string()).min(1).max(MAX_BATCH_NAMES),
         }),
       )
-      .mutation(({ input }) => {
+      .mutation(async ({ input, ctx }) => {
         const cleaned = Array.from(
           new Set(
             input.names
@@ -78,7 +83,7 @@ export const appRouter = router({
           });
         }
 
-        const maxOrderRow = db
+        const maxOrderRow = await ctx.db
           .select({ maxOrder: sql<number>`COALESCE(MAX(${nameOptions.sortOrder}), 0)` })
           .from(nameOptions)
           .get();
@@ -87,40 +92,28 @@ export const appRouter = router({
         const now = new Date().toISOString();
         let addedCount = 0;
 
-        db.transaction((tx) => {
-          for (const item of cleaned) {
-            const res = tx
+        for (let offset = 0; offset < cleaned.length; offset += D1_BATCH_CHUNK_SIZE) {
+          const chunk = cleaned.slice(offset, offset + D1_BATCH_CHUNK_SIZE);
+          const queries = chunk.map((item) => {
+            const order = nextOrder;
+            nextOrder += 1;
+            return ctx.db
               .insert(nameOptions)
-              .values({ name: item, sortOrder: nextOrder, createdAt: now })
-              .onConflictDoNothing({ target: nameOptions.name })
-              .run();
-            if (res.changes > 0) {
-              addedCount += 1;
-              nextOrder += 1;
+              .values({ name: item, sortOrder: order, createdAt: now })
+              .onConflictDoNothing({ target: nameOptions.name });
+          });
+
+          if (queries.length > 0) {
+            const results = await ctx.db.batch(queries as [(typeof queries)[0], ...typeof queries]);
+            for (const res of results) {
+              if ((res.meta?.changes ?? 0) > 0) {
+                addedCount += 1;
+              }
             }
           }
-        });
+        }
 
-        const rows = db
-          .select({
-            id: nameOptions.id,
-            name: nameOptions.name,
-            sortOrder: nameOptions.sortOrder,
-            isPermanent: nameOptions.isPermanent,
-            permanentAt: nameOptions.permanentAt,
-          })
-          .from(nameOptions)
-          .orderBy(asc(nameOptions.sortOrder), asc(nameOptions.id))
-          .all();
-
-        const names = rows.map((row) => ({
-          id: row.id,
-          name: row.name,
-          sortOrder: row.sortOrder,
-          isPermanent: Boolean(row.isPermanent),
-          permanentAt: row.permanentAt,
-        }));
-
+        const names = await listNameOptions(ctx.db);
         return { addedCount, names };
       }),
 
@@ -142,7 +135,7 @@ export const appRouter = router({
             .max(MAX_BATCH_NAMES, `单次最多导入 ${MAX_BATCH_NAMES} 个成员`),
         }),
       )
-      .mutation(({ input }) => {
+      .mutation(async ({ input, ctx }) => {
         const deduped = new Map<string, { name: string; isPermanent: boolean }>();
         for (const entry of input.items) {
           const existing = deduped.get(entry.name);
@@ -154,7 +147,7 @@ export const appRouter = router({
         }
 
         const uniqueItems = Array.from(deduped.values());
-        const maxOrderRow = db
+        const maxOrderRow = await ctx.db
           .select({ maxOrder: sql<number>`COALESCE(MAX(${nameOptions.sortOrder}), 0)` })
           .from(nameOptions)
           .get();
@@ -163,48 +156,35 @@ export const appRouter = router({
         const now = new Date().toISOString();
         let addedCount = 0;
 
-        db.transaction((tx) => {
-          for (const item of uniqueItems) {
-            const res = tx
+        for (let offset = 0; offset < uniqueItems.length; offset += D1_BATCH_CHUNK_SIZE) {
+          const chunk = uniqueItems.slice(offset, offset + D1_BATCH_CHUNK_SIZE);
+          const queries = chunk.map((item) => {
+            const order = nextOrder;
+            nextOrder += 1;
+            return ctx.db
               .insert(nameOptions)
               .values({
                 name: item.name,
-                sortOrder: nextOrder,
+                sortOrder: order,
                 isPermanent: item.isPermanent ? 1 : 0,
                 permanentAt: item.isPermanent ? now : null,
                 createdAt: now,
               })
-              .onConflictDoNothing({ target: nameOptions.name })
-              .run();
-            if (res.changes > 0) {
-              addedCount += 1;
-              nextOrder += 1;
+              .onConflictDoNothing({ target: nameOptions.name });
+          });
+
+          if (queries.length > 0) {
+            const results = await ctx.db.batch(queries as [(typeof queries)[0], ...typeof queries]);
+            for (const res of results) {
+              if ((res.meta?.changes ?? 0) > 0) {
+                addedCount += 1;
+              }
             }
           }
-        });
+        }
 
         const skippedCount = uniqueItems.length - addedCount;
-
-        const rows = db
-          .select({
-            id: nameOptions.id,
-            name: nameOptions.name,
-            sortOrder: nameOptions.sortOrder,
-            isPermanent: nameOptions.isPermanent,
-            permanentAt: nameOptions.permanentAt,
-          })
-          .from(nameOptions)
-          .orderBy(asc(nameOptions.sortOrder), asc(nameOptions.id))
-          .all();
-
-        const names = rows.map((row) => ({
-          id: row.id,
-          name: row.name,
-          sortOrder: row.sortOrder,
-          isPermanent: Boolean(row.isPermanent),
-          permanentAt: row.permanentAt,
-        }));
-
+        const names = await listNameOptions(ctx.db);
         return { addedCount, skippedCount, names };
       }),
 
@@ -219,8 +199,8 @@ export const appRouter = router({
             .max(MAX_NAME_LENGTH, `名字长度不能超过 ${MAX_NAME_LENGTH} 个字符`),
         }),
       )
-      .mutation(({ input }) => {
-        const duplicate = db
+      .mutation(async ({ input, ctx }) => {
+        const duplicate = await ctx.db
           .select({ id: nameOptions.id })
           .from(nameOptions)
           .where(and(eq(nameOptions.name, input.name), ne(nameOptions.id, input.id)))
@@ -233,20 +213,20 @@ export const appRouter = router({
           });
         }
 
-        const info = db
+        const info = await ctx.db
           .update(nameOptions)
           .set({ name: input.name })
           .where(eq(nameOptions.id, input.id))
           .run();
 
-        if (info.changes === 0) {
+        if ((info.meta?.changes ?? 0) === 0) {
           throw new TRPCError({
             code: 'NOT_FOUND',
             message: '未找到该名单选项',
           });
         }
 
-        const row = db
+        const row = await ctx.db
           .select({
             id: nameOptions.id,
             name: nameOptions.name,
@@ -283,9 +263,9 @@ export const appRouter = router({
           isPermanent: z.boolean(),
         }),
       )
-      .mutation(({ input }) => {
+      .mutation(async ({ input, ctx }) => {
         const permanentAt = input.isPermanent ? new Date().toISOString() : null;
-        const info = db
+        const info = await ctx.db
           .update(nameOptions)
           .set({
             isPermanent: input.isPermanent ? 1 : 0,
@@ -294,14 +274,14 @@ export const appRouter = router({
           .where(eq(nameOptions.id, input.id))
           .run();
 
-        if (info.changes === 0) {
+        if ((info.meta?.changes ?? 0) === 0) {
           throw new TRPCError({
             code: 'NOT_FOUND',
             message: '未找到该名单选项',
           });
         }
 
-        const row = db
+        const row = await ctx.db
           .select({
             id: nameOptions.id,
             name: nameOptions.name,
@@ -333,13 +313,13 @@ export const appRouter = router({
 
     delete: adminProcedure
       .input(z.object({ id: z.number().int().positive() }))
-      .mutation(({ input }) => {
-        const info = db
+      .mutation(async ({ input, ctx }) => {
+        const info = await ctx.db
           .delete(nameOptions)
           .where(eq(nameOptions.id, input.id))
           .run();
 
-        if (info.changes === 0) {
+        if ((info.meta?.changes ?? 0) === 0) {
           throw new TRPCError({
             code: 'NOT_FOUND',
             message: '未找到该名单选项',
@@ -351,27 +331,30 @@ export const appRouter = router({
   }),
 
   requests: router({
-    scheduleStatus: publicProcedure.query(() => {
-      syncAutoProcessedRequests();
-      return getAttendanceScheduleStatus();
+    scheduleStatus: publicProcedure.query(async ({ ctx }) => {
+      await syncAutoProcessedRequests(ctx.db);
+      return getAttendanceScheduleStatus(ctx.db);
     }),
 
-    finishToday: adminProcedure.mutation(() => {
-      const result = finishCurrentAttendanceManually();
-      return result;
+    finishToday: adminProcedure.mutation(async ({ ctx }) => {
+      return finishCurrentAttendanceManually(ctx.db);
     }),
 
     checkPending: publicProcedure
       .input(z.object({ name: z.string() }))
-      .query(({ input }) => {
+      .query(async ({ input, ctx }) => {
         const trimmed = input.name.trim();
         if (!trimmed || trimmed.length > MAX_NAME_LENGTH) {
-          return { hasPending: false, isPermanent: false, reason: null as 'permanent' | 'pending' | null };
+          return {
+            hasPending: false,
+            isPermanent: false,
+            reason: null as 'permanent' | 'pending' | null,
+          };
         }
 
-        syncAutoProcessedRequests();
+        await syncAutoProcessedRequests(ctx.db);
 
-        const permanentRow = db
+        const permanentRow = await ctx.db
           .select({ id: nameOptions.id })
           .from(nameOptions)
           .where(and(eq(nameOptions.name, trimmed), eq(nameOptions.isPermanent, 1)))
@@ -385,7 +368,7 @@ export const appRouter = router({
           };
         }
 
-        const existingPending = db
+        const existingPending = await ctx.db
           .select({ id: attendanceRequests.id })
           .from(attendanceRequests)
           .where(
@@ -420,10 +403,10 @@ export const appRouter = router({
             .default(''),
         }),
       )
-      .mutation(({ input, ctx }) => {
-        syncAutoProcessedRequests();
+      .mutation(async ({ input, ctx }) => {
+        await syncAutoProcessedRequests(ctx.db);
 
-        const permanentRow = db
+        const permanentRow = await ctx.db
           .select({ id: nameOptions.id })
           .from(nameOptions)
           .where(and(eq(nameOptions.name, input.name), eq(nameOptions.isPermanent, 1)))
@@ -436,7 +419,7 @@ export const appRouter = router({
           });
         }
 
-        const existingPending = db
+        const existingPending = await ctx.db
           .select({ id: attendanceRequests.id })
           .from(attendanceRequests)
           .where(
@@ -459,11 +442,11 @@ export const appRouter = router({
           deviceToken = generateDeviceToken();
           ctx.setDeviceTokenCookie(deviceToken);
         }
-        const ownerTokenHash = hashToken(deviceToken);
+        const ownerTokenHash = await hashToken(deviceToken);
         const createdAt = new Date().toISOString();
 
         // If this student has a withdrawn record in the current attendance cycle, overwrite it
-        const existingWithdrawn = db
+        const existingWithdrawn = await ctx.db
           .select({ id: attendanceRequests.id })
           .from(attendanceRequests)
           .where(
@@ -476,7 +459,7 @@ export const appRouter = router({
           .get();
 
         if (existingWithdrawn) {
-          const updated = db
+          const updated = await ctx.db
             .update(attendanceRequests)
             .set({
               ownerTokenHash,
@@ -498,8 +481,8 @@ export const appRouter = router({
           return { request: updated };
         }
 
-        const hashCode = generateUniqueHashCode();
-        const inserted = db
+        const hashCode = await generateUniqueHashCode(ctx.db);
+        const inserted = await ctx.db
           .insert(attendanceRequests)
           .values({
             hashCode,
@@ -536,7 +519,7 @@ export const appRouter = router({
             .max(100),
         }),
       )
-      .query(({ input, ctx }) => {
+      .query(async ({ input, ctx }) => {
         if (isHashLookupRateLimited(ctx.clientIp)) {
           throw new TRPCError({
             code: 'TOO_MANY_REQUESTS',
@@ -549,9 +532,9 @@ export const appRouter = router({
           return { requests: [] };
         }
 
-        syncAutoProcessedRequests();
+        await syncAutoProcessedRequests(ctx.db);
 
-        const rows = db
+        const rows = await ctx.db
           .select({
             id: attendanceRequests.id,
             hashCode: attendanceRequests.hashCode,
@@ -596,7 +579,7 @@ export const appRouter = router({
             .refine((value) => /^[0-9A-F]{6}$/.test(value), '无效的记录码'),
         }),
       )
-      .mutation(({ input, ctx }) => {
+      .mutation(async ({ input, ctx }) => {
         if (!ctx.isCsrfSafe) {
           throw new TRPCError({
             code: 'FORBIDDEN',
@@ -604,9 +587,9 @@ export const appRouter = router({
           });
         }
 
-        syncAutoProcessedRequests();
+        await syncAutoProcessedRequests(ctx.db);
 
-        const record = db
+        const record = await ctx.db
           .select({
             id: attendanceRequests.id,
             hashCode: attendanceRequests.hashCode,
@@ -651,7 +634,7 @@ export const appRouter = router({
           });
         }
 
-        const info = db
+        const info = await ctx.db
           .update(attendanceRequests)
           .set({ status: 'withdrawn' })
           .where(
@@ -662,7 +645,7 @@ export const appRouter = router({
           )
           .run();
 
-        if (info.changes === 0) {
+        if ((info.meta?.changes ?? 0) === 0) {
           throw new TRPCError({
             code: 'CONFLICT',
             message: '该记录状态已变更，请刷新后重试',
@@ -681,8 +664,8 @@ export const appRouter = router({
           .optional()
           .default({ q: '' }),
       )
-      .query(({ input }) => {
-        syncAutoProcessedRequests();
+      .query(async ({ input, ctx }) => {
+        await syncAutoProcessedRequests(ctx.db);
 
         const trimmed = input.q.trim();
         const hashQuery = trimmed.replace(/^#/, '').toUpperCase();
@@ -694,24 +677,6 @@ export const appRouter = router({
             })()
           : undefined;
 
-        const requests = db
-          .select({
-            id: attendanceRequests.id,
-            hashCode: attendanceRequests.hashCode,
-            name: attendanceRequests.name,
-            note: attendanceRequests.note,
-            status: attendanceRequests.status,
-            createdAt: attendanceRequests.createdAt,
-          })
-          .from(attendanceRequests)
-          .where(whereCondition)
-          .orderBy(
-            sql`CASE ${attendanceRequests.status} WHEN 'pending' THEN 1 WHEN 'withdrawn' THEN 2 ELSE 3 END ASC`,
-            desc(attendanceRequests.createdAt),
-            desc(attendanceRequests.id),
-          )
-          .all();
-
         const permanentWhere = trimmed
           ? (() => {
               const pattern = `%${escapeLikePattern(trimmed)}%`;
@@ -722,25 +687,45 @@ export const appRouter = router({
             })()
           : eq(nameOptions.isPermanent, 1);
 
-        const permanentMembers = db
-          .select({
-            id: nameOptions.id,
-            name: nameOptions.name,
-            permanentAt: nameOptions.permanentAt,
-          })
-          .from(nameOptions)
-          .where(permanentWhere)
-          .orderBy(desc(nameOptions.permanentAt), asc(nameOptions.sortOrder), asc(nameOptions.id))
-          .all();
-
         const todayStart = getTodayChinaStartIso();
-        const statsRow = db
-          .select({
-            total: sql<number>`COUNT(*)`,
-            today: sql<number>`COALESCE(SUM(CASE WHEN ${attendanceRequests.createdAt} >= ${todayStart} THEN 1 ELSE 0 END), 0)`,
-          })
-          .from(attendanceRequests)
-          .get();
+
+        const [requests, permanentMembers, statsRow, schedule] = await Promise.all([
+          ctx.db
+            .select({
+              id: attendanceRequests.id,
+              hashCode: attendanceRequests.hashCode,
+              name: attendanceRequests.name,
+              note: attendanceRequests.note,
+              status: attendanceRequests.status,
+              createdAt: attendanceRequests.createdAt,
+            })
+            .from(attendanceRequests)
+            .where(whereCondition)
+            .orderBy(
+              sql`CASE ${attendanceRequests.status} WHEN 'pending' THEN 1 WHEN 'withdrawn' THEN 2 ELSE 3 END ASC`,
+              desc(attendanceRequests.createdAt),
+              desc(attendanceRequests.id),
+            )
+            .all(),
+          ctx.db
+            .select({
+              id: nameOptions.id,
+              name: nameOptions.name,
+              permanentAt: nameOptions.permanentAt,
+            })
+            .from(nameOptions)
+            .where(permanentWhere)
+            .orderBy(desc(nameOptions.permanentAt), asc(nameOptions.sortOrder), asc(nameOptions.id))
+            .all(),
+          ctx.db
+            .select({
+              total: sql<number>`COUNT(*)`,
+              today: sql<number>`COALESCE(SUM(CASE WHEN ${attendanceRequests.createdAt} >= ${todayStart} THEN 1 ELSE 0 END), 0)`,
+            })
+            .from(attendanceRequests)
+            .get(),
+          getAttendanceScheduleStatus(ctx.db),
+        ]);
 
         return {
           permanentMembers,
@@ -749,19 +734,19 @@ export const appRouter = router({
             total: statsRow?.total ?? 0,
             today: statsRow?.today ?? 0,
           },
-          schedule: getAttendanceScheduleStatus(),
+          schedule,
         };
       }),
 
     delete: adminProcedure
       .input(z.object({ id: z.number().int().positive() }))
-      .mutation(({ input }) => {
-        const info = db
+      .mutation(async ({ input, ctx }) => {
+        const info = await ctx.db
           .delete(attendanceRequests)
           .where(eq(attendanceRequests.id, input.id))
           .run();
 
-        if (info.changes === 0) {
+        if ((info.meta?.changes ?? 0) === 0) {
           throw new TRPCError({
             code: 'NOT_FOUND',
             message: '未找到该考勤请求',
@@ -779,7 +764,7 @@ export const appRouter = router({
           password: z.string().min(1, '请输入管理密码').max(128),
         }),
       )
-      .mutation(({ input, ctx }) => {
+      .mutation(async ({ input, ctx }) => {
         if (isRateLimited(ctx.clientIp)) {
           throw new TRPCError({
             code: 'TOO_MANY_REQUESTS',
@@ -787,7 +772,12 @@ export const appRouter = router({
           });
         }
 
-        if (!verifyAdminPasscode(input.password)) {
+        const isValid = await verifyAdminPasscode(
+          ctx.db,
+          input.password,
+          ctx.runtimeAdminPassword,
+        );
+        if (!isValid) {
           recordFailedAttempt(ctx.clientIp);
           throw new TRPCError({
             code: 'UNAUTHORIZED',
@@ -796,15 +786,15 @@ export const appRouter = router({
         }
 
         clearAttempts(ctx.clientIp);
-        return createAdminSession();
+        return createAdminSession(ctx.db);
       }),
 
     session: adminProcedure.query(() => {
       return { authenticated: true };
     }),
 
-    logout: adminProcedure.mutation(({ ctx }) => {
-      revokeAdminSession(ctx.token);
+    logout: adminProcedure.mutation(async ({ ctx }) => {
+      await revokeAdminSession(ctx.db, ctx.token);
       return { ok: true };
     }),
   }),

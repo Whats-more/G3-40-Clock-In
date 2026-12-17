@@ -7,6 +7,13 @@ export default defineNuxtConfig({
   modules: ['@pinia/nuxt'],
   css: ['~/assets/css/main.css'],
 
+  nitro: {
+    preset: process.env.NITRO_PRESET || undefined,
+    cloudflare: {
+      nodeCompat: true,
+    },
+  },
+
   app: {
     head: {
       htmlAttrs: { lang: 'zh-CN' },

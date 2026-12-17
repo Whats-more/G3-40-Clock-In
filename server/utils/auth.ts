@@ -1,7 +1,12 @@
-import crypto from 'crypto';
 import { and, eq, gt, lte } from 'drizzle-orm';
-import { db } from '../db';
+import type { AppDb } from '../db';
 import { adminSessions, appMeta } from '../db/schema';
+import {
+  randomHex,
+  sha256Hex,
+  timingSafeEqualStrings,
+  verifyPasswordHash,
+} from './crypto';
 
 const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
 const LOGIN_WINDOW_MS = 15 * 60 * 1000;
@@ -9,25 +14,8 @@ const MAX_LOGIN_ATTEMPTS = 20;
 
 const loginAttempts = new Map<string, number[]>();
 
-export function hashPassword(password: string, saltHex?: string): string {
-  const salt = saltHex ?? crypto.randomBytes(16).toString('hex');
-  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
-  return `${salt}:${derived}`;
-}
-
-export function verifyPasswordHash(password: string, storedHash: string): boolean {
-  const parts = storedHash.split(':');
-  if (parts.length !== 2) return false;
-  const [salt, keyHex] = parts;
-  if (!salt || !keyHex) return false;
-  const derived = crypto.scryptSync(password, salt, 64);
-  const expected = Buffer.from(keyHex, 'hex');
-  if (derived.length !== expected.length) return false;
-  return crypto.timingSafeEqual(derived, expected);
-}
-
-export function hashToken(token: string): string {
-  return crypto.createHash('sha256').update(token).digest('hex');
+export async function hashToken(token: string): Promise<string> {
+  return sha256Hex(token);
 }
 
 export function isRateLimited(clientKey: string): boolean {
@@ -70,16 +58,21 @@ export function clearAttempts(clientKey: string): void {
   loginAttempts.delete(clientKey);
 }
 
-export function verifyAdminPasscode(candidate: string): boolean {
-  const envPasscode = process.env.ADMIN_PASSWORD?.trim();
+export async function verifyAdminPasscode(
+  db: AppDb,
+  candidate: string,
+  runtimeAdminPassword?: string,
+): Promise<boolean> {
+  const envPasscode = (
+    runtimeAdminPassword ??
+    (typeof process !== 'undefined' ? process.env?.ADMIN_PASSWORD : undefined)
+  )?.trim();
+
   if (envPasscode) {
-    const salt = crypto.randomBytes(16).toString('hex');
-    const expected = crypto.scryptSync(envPasscode, salt, 64);
-    const actual = crypto.scryptSync(candidate, salt, 64);
-    return crypto.timingSafeEqual(expected, actual);
+    return timingSafeEqualStrings(envPasscode, candidate);
   }
 
-  const row = db
+  const row = await db
     .select({ value: appMeta.value })
     .from(appMeta)
     .where(eq(appMeta.key, 'admin_password_hash'))
@@ -89,40 +82,46 @@ export function verifyAdminPasscode(candidate: string): boolean {
   return verifyPasswordHash(candidate, row.value);
 }
 
-export function createAdminSession(): { token: string; expiresAt: number } {
+export async function createAdminSession(
+  db: AppDb,
+): Promise<{ token: string; expiresAt: number }> {
   const now = Date.now();
   const expiresAt = now + SESSION_TTL_MS;
-  const rawToken = crypto.randomBytes(32).toString('hex');
+  const rawToken = randomHex(32);
+  const tokenHash = await hashToken(rawToken);
 
-  db.delete(adminSessions).where(lte(adminSessions.expiresAt, now)).run();
-  db.insert(adminSessions)
-    .values({
-      tokenHash: hashToken(rawToken),
+  await db.batch([
+    db.delete(adminSessions).where(lte(adminSessions.expiresAt, now)),
+    db.insert(adminSessions).values({
+      tokenHash,
       createdAt: now,
       expiresAt,
-    })
-    .run();
+    }),
+  ]);
 
   return { token: rawToken, expiresAt };
 }
 
-export function validateAdminSession(token: string | null): boolean {
+export async function validateAdminSession(db: AppDb, token: string | null): Promise<boolean> {
   if (!token) return false;
   const now = Date.now();
-  db.delete(adminSessions).where(lte(adminSessions.expiresAt, now)).run();
+  const tokenHash = await hashToken(token);
 
-  const row = db
+  await db.delete(adminSessions).where(lte(adminSessions.expiresAt, now)).run();
+
+  const row = await db
     .select({ tokenHash: adminSessions.tokenHash })
     .from(adminSessions)
-    .where(and(eq(adminSessions.tokenHash, hashToken(token)), gt(adminSessions.expiresAt, now)))
+    .where(and(eq(adminSessions.tokenHash, tokenHash), gt(adminSessions.expiresAt, now)))
     .get();
 
   return Boolean(row);
 }
 
-export function revokeAdminSession(token: string | null): void {
+export async function revokeAdminSession(db: AppDb, token: string | null): Promise<void> {
   if (!token) return;
-  db.delete(adminSessions).where(eq(adminSessions.tokenHash, hashToken(token))).run();
+  const tokenHash = await hashToken(token);
+  await db.delete(adminSessions).where(eq(adminSessions.tokenHash, tokenHash)).run();
 }
 
 export function extractBearerToken(req: Request): string | null {
@@ -154,23 +153,11 @@ export function extractDeviceToken(req: Request): string | null {
 }
 
 export function generateDeviceToken(): string {
-  return crypto.randomBytes(32).toString('hex');
+  return randomHex(32);
 }
 
 export function buildDeviceTokenCookie(token: string): string {
   return `${DEVICE_COOKIE_NAME}=${token}; Path=/; Max-Age=${DEVICE_COOKIE_MAX_AGE_SECONDS}; HttpOnly; Secure; SameSite=None; Partitioned`;
-}
-
-export function timingSafeEqualHex(a: string, b: string): boolean {
-  if (a.length !== b.length || a.length === 0) return false;
-  try {
-    const bufA = Buffer.from(a, 'hex');
-    const bufB = Buffer.from(b, 'hex');
-    if (bufA.length !== bufB.length || bufA.length === 0) return false;
-    return crypto.timingSafeEqual(bufA, bufB);
-  } catch {
-    return false;
-  }
 }
 
 export function verifyCsrfRequest(req: Request): boolean {
@@ -193,4 +180,3 @@ export function verifyCsrfRequest(req: Request): boolean {
     return false;
   }
 }
-

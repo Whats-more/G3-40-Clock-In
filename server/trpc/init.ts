@@ -1,4 +1,5 @@
 import { initTRPC, TRPCError } from '@trpc/server';
+import { resolveAppDb, type AppDb } from '../db';
 import {
   buildDeviceTokenCookie,
   extractBearerToken,
@@ -9,33 +10,43 @@ import {
 } from '../utils/auth';
 
 export interface TRPCContext {
+  db: AppDb;
   clientIp: string;
   token: string | null;
   isAdmin: boolean;
   deviceToken: string | null;
   deviceTokenHash: string | null;
   isCsrfSafe: boolean;
+  runtimeAdminPassword?: string;
   setDeviceTokenCookie: (deviceToken: string) => void;
 }
 
-export function createTRPCContext(
-  req: Request,
-  resHeaders: Headers,
-  clientIp: string,
-): TRPCContext {
+export async function createTRPCContext(options: {
+  req: Request;
+  resHeaders: Headers;
+  clientIp: string;
+  d1Binding?: D1Database;
+  runtimeAdminPassword?: string;
+}): Promise<TRPCContext> {
+  const { req, resHeaders, clientIp, d1Binding, runtimeAdminPassword } = options;
+  const db = await resolveAppDb(d1Binding);
   const token = extractBearerToken(req);
-  const isAdmin = validateAdminSession(token);
   const deviceToken = extractDeviceToken(req);
-  const deviceTokenHash = deviceToken ? hashToken(deviceToken) : null;
+  const [isAdmin, deviceTokenHash] = await Promise.all([
+    validateAdminSession(db, token),
+    deviceToken ? hashToken(deviceToken) : Promise.resolve(null),
+  ]);
   const isCsrfSafe = verifyCsrfRequest(req);
 
   return {
+    db,
     clientIp,
     token,
     isAdmin,
     deviceToken,
     deviceTokenHash,
     isCsrfSafe,
+    runtimeAdminPassword,
     setDeviceTokenCookie(nextToken: string) {
       resHeaders.append('Set-Cookie', buildDeviceTokenCookie(nextToken));
     },
