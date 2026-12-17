@@ -5,5 +5,5 @@ pages_build_output_dir = "dist"
 
 [[d1_databases]]
 binding = "DB"
-database_name = "attendance-db"
-database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+database_name = "g3-40-clock-in-db"
+database_id = "5d98009d-c86f-419c-9e71-fd35497c477c"
